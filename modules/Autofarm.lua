@@ -67,6 +67,31 @@ local Stuck = false
 local TweenSpeed = 50
 local StickDistance = 4
 
+-- Move mode: "Fly" (tween) or "Teleport" (jump to the target)
+local MoveMode = "Fly"
+
+-- Target filter
+local MaxTargetDistance = 0 -- 0 = no limit
+
+-- Rollback: the server moved us back by more than this many studs while we glued to a target
+local RollbackDistance = 30
+local RollbackPauseSeconds = 1.0
+local BlacklistSeconds = 8
+local PausedUntil = 0
+local LastStickPos = nil
+local BadTargets = setmetatable({}, { __mode = "k" }) -- [mob] = os.clock() until
+local RollbackCount = 0
+
+-- Approach point: stand where the target is in line of sight and not inside geometry
+local PickVisibleApproach = true
+local ActiveOffset = nil
+local ActiveOffsetFor = nil
+local ActiveOffsetAt = 0
+local APPROACH_RECHECK = 0.5
+
+local NotifyWindow = nil
+local LastNotify = 0
+
 local OffsetX = 0
 local OffsetY = 3
 local OffsetZ = 0
@@ -249,6 +274,26 @@ end)
 -- Target pick
 ------------------------------------------------------------
 
+local function notify(title, text, kind)
+    if not NotifyWindow or not NotifyWindow.Notify then
+        return
+    end
+    local now = os.clock()
+    if now - LastNotify < 2 then
+        return
+    end
+    LastNotify = now
+    pcall(function()
+        NotifyWindow:Notify({
+            Title = title,
+            Text = text,
+            Type = kind or "warn",
+            Key = "autofarm:" .. tostring(title),
+            Duration = 3,
+        })
+    end)
+end
+
 local function findNearestMob()
     if next(SelectedMobs) == nil then
         return nil, nil
@@ -265,10 +310,14 @@ local function findNearestMob()
     local bestDist = math.huge
     local origin = root.Position
 
+    local now = os.clock()
+
     for mob, hitbox in pairs(MobCache) do
         if isMobAlive(mob, hitbox) and matchMobType(mob.Name) then
             local d = (origin - hitbox.Position).Magnitude
-            if d < bestDist then
+            local banned = BadTargets[mob] and BadTargets[mob] > now
+            local tooFar = MaxTargetDistance > 0 and d > MaxTargetDistance
+            if not banned and not tooFar and d < bestDist then
                 bestDist = d
                 bestMob = mob
                 bestHitbox = hitbox
@@ -285,8 +334,91 @@ end
 -- Offset CFrame on hitbox
 ------------------------------------------------------------
 
+local function approachParams(mob, hitbox)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    if LocalPlayer.Character then
+        table.insert(ignore, LocalPlayer.Character)
+    end
+    if mob then
+        table.insert(ignore, mob)
+    end
+    if hitbox then
+        table.insert(ignore, hitbox)
+    end
+    params.FilterDescendantsInstances = ignore
+    return params
+end
+
+-- точка свободна: не внутри геометрии и с неё видно цель
+local function isApproachClear(point, hitbox, params)
+    local overlap = OverlapParams.new()
+    overlap.FilterType = Enum.RaycastFilterType.Exclude
+    overlap.FilterDescendantsInstances = params.FilterDescendantsInstances
+
+    local okParts, parts = pcall(function()
+        return Workspace:GetPartBoundsInRadius(point, 1.5, overlap)
+    end)
+    if okParts and parts then
+        for _, part in ipairs(parts) do
+            if part.CanCollide and part.Transparency < 1 and not part:IsA("Terrain") then
+                return false
+            end
+        end
+    end
+
+    local dir = hitbox.Position - point
+    if dir.Magnitude < 0.05 then
+        return true
+    end
+    local hit = Workspace:Raycast(point, dir, params)
+    return hit == nil
+end
+
+-- выбираем смещение: сначала заданное пользователем, потом повороты вокруг цели и подъём
+local function chooseOffset(mob, hitbox)
+    local base = Vector3.new(OffsetX, OffsetY, OffsetZ)
+    if not PickVisibleApproach or not hitbox then
+        return base
+    end
+
+    local params = approachParams(mob, hitbox)
+
+    if isApproachClear(hitbox.Position + base, hitbox, params) then
+        return base
+    end
+
+    local flat = Vector3.new(base.X, 0, base.Z)
+    if flat.Magnitude < 1 then
+        flat = Vector3.new(0, 0, math.max(StickDistance, 3))
+    end
+
+    for _, lift in ipairs({ 0, 3, 6 }) do
+        for _, angle in ipairs({ 90, -90, 180, 45, -45, 135, -135 }) do
+            local rot = CFrame.Angles(0, math.rad(angle), 0) * flat
+            local cand = Vector3.new(rot.X, base.Y + lift, rot.Z)
+            if isApproachClear(hitbox.Position + cand, hitbox, params) then
+                return cand
+            end
+        end
+    end
+
+    return base
+end
+
+local function currentOffset(hitbox)
+    local now = os.clock()
+    if ActiveOffsetFor ~= hitbox or not ActiveOffset or (PickVisibleApproach and now - ActiveOffsetAt >= APPROACH_RECHECK) then
+        ActiveOffset = chooseOffset(ActiveMob, hitbox)
+        ActiveOffsetFor = hitbox
+        ActiveOffsetAt = now
+    end
+    return ActiveOffset
+end
+
 local function targetCFrame(hitbox)
-    local off = Vector3.new(OffsetX, OffsetY, OffsetZ)
+    local off = currentOffset(hitbox)
     local pos = hitbox.Position + off
 
     -- Face the mob only around the Y axis.
@@ -320,6 +452,20 @@ local function unstick()
     stopTween()
     ActiveMob = nil
     ActiveHitbox = nil
+    ActiveOffset = nil
+    ActiveOffsetFor = nil
+    LastStickPos = nil
+end
+
+-- сервер вернул позицию: бросаем цель, делаем паузу, цель на время не берём
+local function handleRollback(distance)
+    RollbackCount += 1
+    if ActiveMob then
+        BadTargets[ActiveMob] = os.clock() + BlacklistSeconds
+    end
+    unstick()
+    PausedUntil = os.clock() + RollbackPauseSeconds
+    notify("Rollback", string.format("Сервер вернул позицию (%.0f). Выбираю другую цель.", distance or 0), "warn")
 end
 
 local function stickTo(hitbox)
@@ -330,6 +476,7 @@ local function stickTo(hitbox)
     root.CFrame = targetCFrame(hitbox)
     root.AssemblyLinearVelocity = Vector3.zero
     root.AssemblyAngularVelocity = Vector3.zero
+    LastStickPos = root.Position
 end
 
 local function flyToHitbox(hitbox)
@@ -346,6 +493,14 @@ local function flyToHitbox(hitbox)
     end
 
     stopTween()
+
+    -- Teleport mode: jump straight to the target
+    if MoveMode == "Teleport" then
+        root.CFrame = goal
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        return isHitboxAlive(hitbox)
+    end
 
     local speed = math.max(1, TweenSpeed)
     local duration = math.max(0.05, dist / speed)
@@ -367,12 +522,28 @@ local function flyToHitbox(hitbox)
         end
     end)
 
+    local lastPos = root.Position
+
     while FarmEnabled and not done do
         if not isCharacterValid() or not isHitboxAlive(hitbox) then
             break
         end
         if ActiveTween ~= tw then
             break
+        end
+        -- сервер вернул нас назад посреди полёта
+        local cur = getRoot()
+        if cur then
+            local jump = (cur.Position - lastPos).Magnitude
+            if jump > RollbackDistance then
+                if conn then
+                    conn:Disconnect()
+                end
+                stopTween()
+                handleRollback(jump)
+                return false
+            end
+            lastPos = cur.Position
         end
         -- early stick if already close (target moved toward us)
         local r = getRoot()
@@ -508,6 +679,14 @@ local function bindHeartbeat()
         if not isMobAlive(ActiveMob, ActiveHitbox) then
             unstick()
             return
+        end
+        local root = getRoot()
+        if root and LastStickPos then
+            local jump = (root.Position - LastStickPos).Magnitude
+            if jump > RollbackDistance then
+                handleRollback(jump)
+                return
+            end
         end
         stickTo(ActiveHitbox)
     end)
@@ -694,6 +873,13 @@ local function flyToPosition(pos)
 
     stopTween()
 
+    if MoveMode == "Teleport" then
+        root.CFrame = goal
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        return true
+    end
+
     local speed = math.max(1, TweenSpeed)
     local duration = math.max(0.05, dist / speed)
     local tw = TweenService:Create(
@@ -835,6 +1021,12 @@ local function startFarm()
                 continue
             end
 
+            -- пауза после отката позиции
+            if os.clock() < PausedUntil then
+                task.wait(0.1)
+                continue
+            end
+
             -- no mob types selected OR none alive nearby -> rest point
             if next(SelectedMobs) == nil then
                 goRestAndWait()
@@ -894,6 +1086,8 @@ end
 ------------------------------------------------------------
 
 return function(Window, meta)
+    NotifyWindow = Window
+
     local Tab = Window:CreateTab({
         Name = "BuniFarm",
         Icon = "AF",
@@ -934,6 +1128,54 @@ return function(Window, meta)
     ------------------------------------------------------------
 
     local MoveSection = Tab:CreateSection({ Name = "Movement" })
+
+    MoveSection:AddDropdown({
+        Text = "Move mode",
+        Options = { "Fly", "Teleport" },
+        Default = "Fly",
+        ConfigKey = "autofarm.moveMode",
+        Callback = function(Value)
+            if type(Value) == "table" then
+                Value = Value[1]
+            end
+            MoveMode = (Value == "Teleport") and "Teleport" or "Fly"
+            stopTween()
+        end,
+    })
+
+    MoveSection:AddSlider({
+        Text = "Max target distance (0 = no limit)",
+        Min = 0,
+        Max = 2000,
+        Default = 0,
+        Increment = 10,
+        ConfigKey = "autofarm.maxTargetDistance",
+        Callback = function(Value)
+            MaxTargetDistance = math.max(0, tonumber(Value) or 0)
+        end,
+    })
+
+    MoveSection:AddToggle({
+        Text = "Pick visible approach point",
+        Default = true,
+        ConfigKey = "autofarm.visibleApproach",
+        Callback = function(Value)
+            PickVisibleApproach = Value and true or false
+            ActiveOffset = nil
+        end,
+    })
+
+    MoveSection:AddSlider({
+        Text = "Rollback distance",
+        Min = 10,
+        Max = 150,
+        Default = 30,
+        Increment = 5,
+        ConfigKey = "autofarm.rollbackDistance",
+        Callback = function(Value)
+            RollbackDistance = math.max(5, tonumber(Value) or 30)
+        end,
+    })
 
     MoveSection:AddSlider({
         Text = "Tween Speed",
